@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Заметки</title>
+  <link rel="stylesheet" href="{{ static_url('style.css') }}">
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Заметки</h1>
+      <p class="muted">CRUD · YDB Serverless · статика из Object Storage<br>
+        Ответил экземпляр: <code>{{ hostname }}</code></p>
+    </header>
+
+    <form id="note-form" autocomplete="off">
+      <input type="hidden" id="note-id">
+      <label>Заголовок
+        <input id="title" maxlength="200" required>
+      </label>
+      <label>Текст
+        <textarea id="body" rows="5" maxlength="5000"></textarea>
+      </label>
+      <div class="actions">
+        <button type="submit" id="save">Сохранить</button>
+        <button type="button" id="cancel" class="secondary" hidden>Отмена</button>
+      </div>
+      <p id="message" role="status"></p>
+    </form>
+
+    <ul id="notes" aria-live="polite"></ul>
+  </main>
+  <script src="{{ static_url('app.js') }}" defer></script>
+</body>
+</html>

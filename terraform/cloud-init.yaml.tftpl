@@ -1,0 +1,114 @@
+#cloud-config
+# Первичная настройка ВМ: пользователь, Nginx, Python-окружение, скачивание приложения.
+# Код приложения ВМ берёт сама из закрытого бакета токеном своего сервисного аккаунта.
+disable_root: true
+ssh_pwauth: false
+allow_public_ssh_keys: false
+
+users:
+  - name: vmadmin
+    groups: [sudo]
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: 'ALL=(ALL) NOPASSWD:ALL'
+    ssh_authorized_keys:
+      - ${jsonencode(ssh_public_key)}
+
+package_update: true
+packages:
+  - nginx
+  - python3-venv
+  - python3-pip
+  - curl
+
+write_files:
+  # /health отдаёт сам Nginx (проверка из гайда проходит сразу после cloud-init).
+  # Состояние приложения показывает /api/health: его проверяет балансировщик.
+  - path: /var/www/html/health
+    permissions: '0644'
+    content: "ok\n"
+    defer: true
+  - path: /etc/nginx/sites-available/notes
+    permissions: '0644'
+    defer: true
+    content: |
+      server {
+          listen 80 default_server;
+          server_name _;
+          location = /health {
+              root /var/www/html;
+              default_type text/plain;
+          }
+          location / {
+              proxy_pass http://127.0.0.1:8080;
+              proxy_set_header Host $host;
+              proxy_set_header X-Real-IP $remote_addr;
+              proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              proxy_connect_timeout 5s;
+              proxy_read_timeout 30s;
+          }
+      }
+  - path: /etc/notes.env
+    permissions: '0644'
+    content: |
+      YDB_ENDPOINT=${ydb_endpoint}
+      YDB_DATABASE=${ydb_database}
+      STATIC_BASE_URL=${static_base_url}
+      FUNCTION_URL=${function_url}
+      PORT=8080
+      ENABLE_TEST_ERROR=${test_endpoint}
+  - path: /opt/notes/requirements.txt
+    permissions: '0644'
+    content: |
+      ${indent(6, requirements)}
+  - path: /etc/systemd/system/notes.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Notes app (gunicorn)
+      After=network-online.target
+
+      [Service]
+      User=vmadmin
+      WorkingDirectory=/opt/notes/app
+      EnvironmentFile=/etc/notes.env
+      ExecStart=/opt/notes/venv/bin/gunicorn -w 2 -b 127.0.0.1:8080 app:app
+      Restart=on-failure
+
+      [Install]
+      WantedBy=multi-user.target
+  # Скачивание артефакта (код приложения) из закрытого бакета по IAM-токену сервисного аккаунта ВМ.
+  # Права могут применяться не сразу, поэтому несколько попыток.
+  - path: /usr/local/sbin/fetch-app
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -u
+      for attempt in $(seq 1 30); do
+        TOKEN=$(curl -fsS -H 'Metadata-Flavor: Google' \
+          http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token \
+          | python3 -c 'import sys, json; print(json.load(sys.stdin)["access_token"])') || { sleep 10; continue; }
+        if curl -fsS -H "X-YaCloud-SubjectToken: $TOKEN" \
+          "https://storage.yandexcloud.net/${artifact_bucket}/${artifact_key}" -o /tmp/app.tgz; then
+          tar xzf /tmp/app.tgz -C /opt/notes/app
+          chown -R vmadmin:vmadmin /opt/notes
+          systemctl enable --now notes
+          echo "приложение установлено (попытка $attempt)"
+          exit 0
+        fi
+        sleep 10
+      done
+      echo "не удалось скачать приложение из бакета" >&2
+      exit 1
+
+runcmd:
+  - mkdir -p /opt/notes/app
+  - python3 -m venv /opt/notes/venv
+  - /opt/notes/venv/bin/pip install --no-cache-dir -r /opt/notes/requirements.txt
+  - chown -R vmadmin:vmadmin /opt/notes
+  - rm -f /etc/nginx/sites-enabled/default
+  - ln -sf /etc/nginx/sites-available/notes /etc/nginx/sites-enabled/notes
+  - systemctl daemon-reload
+  - systemctl enable nginx
+  - systemctl restart nginx
+  - /usr/local/sbin/fetch-app
